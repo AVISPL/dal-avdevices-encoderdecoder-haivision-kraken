@@ -9,10 +9,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
-import java.net.ConnectException;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
-import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
@@ -212,62 +208,16 @@ public class HaivisionKrakenCommunicator extends RestCommunicator implements Mon
 	private GenericStatistics genericStatistics = new GenericStatistics();
 
 	/**
+	 * Adapter metadata (version, build date, uptime), reported in the AdapterMetadata group
+	 */
+	private final AdapterMetadata adapterMetadata;
+
+	/**
 	 * Constructs a new instance of HaivisionKrakenCommunicator.
 	 */
 	public HaivisionKrakenCommunicator() throws IOException {
+		adapterMetadata = new AdapterMetadata();
 		this.setTrustAllCertificates(true);
-	}
-
-	/**
-	 * {@inheritDoc}
-	 * <p>
-	 *
-	 * Check for available devices before retrieving the value
-	 * ping latency information to Symphony
-	 */
-	@Override
-	public int ping() throws Exception {
-		if (this.pingMode == PingMode.ICMP) {
-			return super.ping();
-		} else if (this.pingMode == PingMode.TCP) {
-			if (isInitialized()) {
-				long pingResultTotal = 0L;
-
-				for (int i = 0; i < this.getPingAttempts(); i++) {
-					long startTime = System.currentTimeMillis();
-
-					try (Socket puSocketConnection = new Socket(this.host, this.getPort())) {
-						puSocketConnection.setSoTimeout(this.getPingTimeout());
-						if (puSocketConnection.isConnected()) {
-							long pingResult = System.currentTimeMillis() - startTime;
-							pingResultTotal += pingResult;
-							if (this.logger.isTraceEnabled()) {
-								this.logger.trace(String.format("PING OK: Attempt #%s to connect to %s on port %s succeeded in %s ms", i + 1, host, this.getPort(), pingResult));
-							}
-						} else {
-							if (this.logger.isDebugEnabled()) {
-								this.logger.debug(String.format("PING DISCONNECTED: Connection to %s did not succeed within the timeout period of %sms", host, this.getPingTimeout()));
-							}
-							return this.getPingTimeout();
-						}
-					} catch (SocketTimeoutException | ConnectException tex) {
-						throw new RuntimeException("Socket connection timed out", tex);
-					} catch (UnknownHostException ex) {
-						throw new UnknownHostException(String.format("Connection timed out, UNKNOWN host %s", host));
-					} catch (Exception e) {
-						if (this.logger.isWarnEnabled()) {
-							this.logger.warn(String.format("PING TIMEOUT: Connection to %s did not succeed, UNKNOWN ERROR %s: ", host, e.getMessage()));
-						}
-						return this.getPingTimeout();
-					}
-				}
-				return Math.max(1, Math.toIntExact(pingResultTotal / this.getPingAttempts()));
-			} else {
-				throw new IllegalStateException("Cannot use device class without calling init() first");
-			}
-		} else {
-			throw new IllegalArgumentException("Unknown PING Mode: " + pingMode);
-		}
 	}
 
 	/**
@@ -340,8 +290,11 @@ public class HaivisionKrakenCommunicator extends RestCommunicator implements Mon
 				populateSystemLoadInfo(stats);
 				populateServiceInfo(stats);
 				populateGenerateStatistics(stats);
+				populateAdapterMetadata(stats);
 				extendedStatistics.setStatistics(stats);
 				localExtendedStatistics = extendedStatistics;
+			} else if (localExtendedStatistics != null && localExtendedStatistics.getStatistics() != null) {
+				populateAdapterMetadata(localExtendedStatistics.getStatistics());
 			}
 			isEmergencyDelivery = false;
 		} finally {
@@ -362,6 +315,15 @@ public class HaivisionKrakenCommunicator extends RestCommunicator implements Mon
 	}
 
 	/**
+	 * Add the AdapterMetadata group (adapter version, build date, uptime) to the statistics
+	 *
+	 * @param statistics statistics to add the properties to
+	 */
+	private void populateAdapterMetadata(Map<String, String> statistics) {
+		adapterMetadata.populate(statistics);
+	}
+
+	/**
 	 * generate GenericStatistics for adaptor
 	 *
 	 * @param stats a map to store system information as key-value pairs
@@ -369,13 +331,23 @@ public class HaivisionKrakenCommunicator extends RestCommunicator implements Mon
 	private void populateGenerateStatistics(Map<String, String> stats) {
 		String systemCPU = HaivisionConstant.SYSTEM + HaivisionConstant.HASH + SystemLoad.SYS_CPU_LOAD.getName();
 		String systemUptime = HaivisionConstant.SYSTEM + HaivisionConstant.HASH + SystemLoad.SYS_UP_TIME.getName();
-		if(stats.get(systemCPU) != null){
-			 genericStatistics.setCpuPercentage(Float.valueOf(stats.get(systemCPU)));
-			stats.remove(systemCPU);
+		// SystemCPULoad(%) stays in extended properties (System group); it is also reported as a generic statistic
+		String cpu = stats.get(systemCPU);
+		if (cpu != null && !HaivisionConstant.NONE.equals(cpu)) {
+			try {
+				genericStatistics.setCpuPercentage(Float.valueOf(cpu));
+			} catch (NumberFormatException e) {
+				this.logger.warn("Unable to parse CPU load value: " + cpu, e);
+			}
 		}
-		if(stats.get(systemUptime) != null) {
-			genericStatistics.setUpTime(Long.parseLong(stats.get(systemUptime)) * 1000L);
-			stats.remove(systemUptime);
+		// Uptime is reported in the Main group (SystemsEnum.UPTIME); System#SystemUptime only feeds the generic statistic
+		String uptime = stats.remove(systemUptime);
+		if (uptime != null && !HaivisionConstant.NONE.equals(uptime)) {
+			try {
+				genericStatistics.setUpTime(Long.parseLong(uptime) * 1000L);
+			} catch (NumberFormatException e) {
+				this.logger.warn("Unable to parse uptime value: " + uptime, e);
+			}
 		}
 	}
 
